@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""
+astra_raw_depth.py -- Orbbec Astra Pro depth tool using orbbec-astra-raw.
+
+Bypasses the OpenNI2/pyorbbecsdk stack entirely, communicating with the
+depth sensor over raw USB. Provides a live colorized depth view, center
+ROI sampling, ground-truth accuracy logging, and headless capture.
+
+Install:
+    pip install orbbec-astra-raw[viewer]
+    # And ensure the udev rule is in place (see above).
+
+Controls (interactive window):
+  q / ESC   quit
+  g         set ground truth (mm)
+  SPACE     capture 2s at current ground truth
+  r         undo last capture
+  s         save current depth frame (.npy)
+  h         toggle HUD
+  v         toggle video recording
+  m         cycle colormap
+
+Examples:
+  # Live view
+  python3 astra_raw_depth.py --label indoor
+
+  # Headless: 60s at 1m, log every 3s
+  python3 astra_raw_depth.py --headless --duration 60 \
+      --ground-mm 1000 --auto-capture 3 --save-csv ~/bench/run.csv
+"""
+
+import os, sys, time, argparse, threading, csv
+from collections import deque
+from pathlib import Path
+import numpy as np
+import cv2
+
+try:
+    from astra_raw import AstraIRCamera
+except ImportError:
+    print("FATAL: orbbec-astra-raw not installed.")
+    print("  pip install orbbec-astra-raw[viewer]")
+    sys.exit(1)
+
+# ============================================================
+# Camera wrapper (threaded to decouple USB reads from display)
+# ============================================================
+class AstraRawCapture:
+    def __init__(self):
+        self.cam = AstraIRCamera()
+        self.cam.open()
+        self.latest_depth = None
+        self.latest_ir = None
+        self.latest_color = None
+        self.lock = threading.Lock()
+        self.frames_ok = 0
+        self.frames_err = 0
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        while self.running:
+            try:
+                depth = self.cam.read_depth_mm()  # (480, 640) float32 mm
+                ir = self.cam.read_ir()          # (480, 640) uint16
+                color = self.cam.read_color()    # (480, 640, 3) BGR or None
+                if depth is not None:
+                    with self.lock:
+                        self.latest_depth = depth
+                        self.latest_ir = ir
+                        self.latest_color = color
+                        self.frames_ok += 1
+            except Exception as e:
+                self.frames_err += 1
+                time.sleep(0.05)
+
+    def read_depth(self):
+        with self.lock:
+            return None if self.latest_depth is None else self.latest_depth.copy()
+
+    def read_color(self):
+        with self.lock:
+            return None if self.latest_color is None else self.latest_color.copy()
+
+    def stop(self):
+        self.running = False
+        try:
+            self.thread.join(1.0)
+        except Exception:
+            pass
+        try:
+            self.cam.close()
+        except Exception:
+            pass
+
+# ============================================================
+# Visualisation helpers
+# ============================================================
+COLORMAPS = [
+    ("JET",     cv2.COLORMAP_JET),
+    ("TURBO",   cv2.COLORMAP_TURBO if hasattr(cv2, "COLORMAP_TURBO")
+                else cv2.COLORMAP_JET),
+    ("VIRIDIS", cv2.COLORMAP_VIRIDIS),
+    ("BONE",    cv2.COLORMAP_BONE),
+]
+
+def colorize_depth(d, max_mm, cmap=cv2.COLORMAP_JET):
+    d8 = np.clip(d, 0, max_mm) / max_mm * 255.0
+    d8 = d8.astype(np.uint8)
+    col = cv2.applyColorMap(d8, cmap)
+    col[d <= 0] = (0, 0, 0)
+    return col
+
+def put(img, text, pos, color=(255, 255, 255), scale=0.55, thick=2):
+    cv2.putText(img, text, pos, cv2.FONT_HERSHEY_SIMPLEX,
+                scale, (0, 0, 0), thick + 2, cv2.LINE_AA)
+    cv2.putText(img, text, pos, cv2.FONT_HERSHEY_SIMPLEX,
+                scale, color, thick, cv2.LINE_AA)
+
+# ============================================================
+# Sampling
+# ============================================================
+def roi_stats(d, cx, cy, r=15):
+    h, w = d.shape
+    y1, y2 = max(0, cy - r), min(h, cy + r + 1)
+    x1, x2 = max(0, cx - r), min(w, cx + r + 1)
+    roi = d[y1:y2, x1:x2]
+    valid = roi[roi > 0]
+    if valid.size == 0:
+        return dict(median=None, mean=None, std=None,
+                    vmin=None, vmax=None, valid_pct=0.0, n=0)
+    return dict(
+        median=float(np.median(valid)),
+        mean=float(valid.mean()),
+        std=float(valid.std()),
+        vmin=float(valid.min()),
+        vmax=float(valid.max()),
+        valid_pct=100.0 * valid.size / roi.size,
+        n=int(valid.size),
+    )
+
+def full_stats(d):
+    valid = d[d > 0]
+    if valid.size == 0:
+        return dict(nonzero=0, pct=0.0)
+    return dict(nonzero=int(valid.size),
+                pct=100.0 * valid.size / d.size)
+
+# ============================================================
+# CSV / summary
+# ============================================================
+def save_csv(path, rows):
+    if not rows:
+        return
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+
+def print_summary(rows):
+    if not rows:
+        print("\nno captures")
+        return
+    by_gt = {}
+    for r in rows:
+        by_gt.setdefault(int(r["ground_mm"]), []).append(r)
+
+    print(f"\n{'ground':>8} {'n':>3} {'median':>8} "
+          f"{'mean_err':>10} {'mean_|err|':>11} {'mean_std':>9}")
+    all_abs = []
+    for gt in sorted(by_gt):
+        rs = by_gt[gt]
+        meds = [r["median_mm"] for r in rs]
+        errs = [r["error_mm"] for r in rs]
+        abs_e = [r["abs_error_mm"] for r in rs]
+        stds = [r["std_mm"] for r in rs if r.get("std_mm") is not None]
+        all_abs.extend(abs_e)
+        print(f"{gt:>8} {len(rs):>3} {np.median(meds):>8.0f} "
+              f"{np.mean(errs):>+10.1f} {np.mean(abs_e):>11.1f} "
+              f"{np.mean(stds) if stds else 0:>9.1f}")
+    if all_abs:
+        print(f"\nOverall MAE: {np.mean(all_abs):.1f} mm  "
+              f"({len(all_abs)} captures)")
+
+# ============================================================
+# Capture helpers
+# ============================================================
+def finish_capture(captures, state, vals, label):
+    if not vals:
+        print("  capture empty -- discarded")
+        return None
+    arr = np.array(vals)
+    med = float(np.median(arr))
+    err = med - state["ground_mm"]
+    row = dict(
+        t=time.strftime("%Y-%m-%d %H:%M:%S"),
+        label=label,
+        ground_mm=state["ground_mm"],
+        median_mm=round(med, 1),
+        mean_mm=round(float(arr.mean()), 1),
+        std_mm=round(float(arr.std()), 1),
+        min_mm=round(float(arr.min()), 1),
+        max_mm=round(float(arr.max()), 1),
+        error_mm=round(err, 1),
+        abs_error_mm=round(abs(err), 1),
+        n_frames=len(arr),
+    )
+    captures.append(row)
+    print(f"  #{len(captures)}: gt={int(state['ground_mm'])}mm  "
+          f"med={row['median_mm']}  "
+          f"err={row['error_mm']:+}  "
+          f"std={row['std_mm']}")
+    return row
+
+def save_frame(d, outdir, tag):
+    Path(outdir).mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    npz = os.path.join(outdir, f"{tag}_{ts}.npy")
+    np.save(npz, d.astype(np.uint16))
+    png = os.path.join(outdir, f"{tag}_{ts}.png")
+    col = colorize_depth(d, 4000)
+    cv2.imwrite(png, col)
+    return npz, png
+
+# ============================================================
+# Main
+# ============================================================
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--label", default="run")
+    ap.add_argument("--max-mm", type=float, default=4000)
+    ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--duration", type=float, default=0)
+    ap.add_argument("--auto-capture", type=float, default=0)
+    ap.add_argument("--capture-secs", type=float, default=2.0)
+    ap.add_argument("--ground-mm", type=float, default=None)
+    ap.add_argument("--save-csv", default=None)
+    ap.add_argument("--save-video", default=None)
+    ap.add_argument("--save-npy", default=None)
+    args = ap.parse_args()
+
+    # ---- open hardware ----
+    try:
+        capture = AstraRawCapture()
+    except Exception as e:
+        print(f"FATAL: {e}")
+        print("  Ensure the udev rule is set and the camera is plugged in.")
+        return 1
+
+    # wait for first depth frame
+    t0 = time.time()
+    while time.time() - t0 < 5:
+        if capture.read_depth() is not None:
+            break
+        time.sleep(0.05)
+    else:
+        print("no depth frames in 5s")
+        capture.stop()
+        return 1
+    print("[astra-raw] flowing")
+
+    # ---- state ----
+    ground_mm = args.ground_mm
+    if ground_mm is not None:
+        print(f"ground truth = {ground_mm} mm")
+
+    captures = []
+    cur_capture = None
+    cur_vals = []
+    roll_vals = deque(maxlen=30)
+    frame_times = deque(maxlen=60)
+
+    cmap_idx = 0
+    show_hud = True
+    recording = False
+    vw = None
+    vw_size = None
+
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    csv_path = args.save_csv or f"depth_{args.label}_{ts}.csv"
+
+    if not args.headless:
+        win = f"astra_raw_depth [{args.label}]"
+        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        print("controls: q=quit s=save SPACE=capture g=ground "
+              "r=undo h=HUD v=record m=cmap")
+
+    t_start = time.time()
+    last_autocap = time.time()
+    last_status = 0.0
+
+    try:
+        while True:
+            d = capture.read_depth()
+            if d is None:
+                time.sleep(0.005)
+                continue
+
+            now = time.time()
+            wall = now - t_start
+            frame_times.append(now)
+
+            dh, dw = d.shape
+            cx, cy = dw // 2, dh // 2
+            rs = roi_stats(d, cx, cy, r=15)
+            fs = full_stats(d)
+
+            if rs["median"] is not None:
+                roll_vals.append(rs["median"])
+                if cur_capture is not None:
+                    cur_vals.append(rs["median"])
+
+            # auto-finish capture
+            if (cur_capture is not None
+                    and (now - cur_capture["t0"]) >= args.capture_secs):
+                finish_capture(captures, cur_capture, cur_vals, args.label)
+                cur_capture = None
+                cur_vals = []
+
+            # ---- build depth panel ----
+            cmap = COLORMAPS[cmap_idx][1]
+            vis = colorize_depth(d, args.max_mm, cmap)
+            cv2.drawMarker(vis, (cx, cy), (255, 255, 255),
+                           cv2.MARKER_CROSS, 24, 2)
+            cv2.rectangle(vis, (cx - 15, cy - 15),
+                          (cx + 15, cy + 15), (255, 255, 255), 1)
+            panel_h = 480
+            pw = int(dw * panel_h / dh)
+            vis = cv2.resize(vis, (pw, panel_h),
+                             interpolation=cv2.INTER_NEAREST)
+
+            # ---- HUD ----
+            if show_hud:
+                put(vis, f"depth {dw}x{dh} (raw)",
+                    (10, 24), (200, 200, 200), 0.55, 1)
+                if rs["median"] is not None:
+                    put(vis, f"center  {rs['median']:6.0f} mm",
+                        (10, 52), (0, 255, 255), 0.75, 2)
+                    put(vis, f"valid   {rs['valid_pct']:5.1f}%",
+                        (10, 78), (0, 200, 255), 0.55, 1)
+                else:
+                    put(vis, "center  NO READING", (10, 52),
+                        (0, 0, 255), 0.75, 2)
+
+                put(vis, f"nonzero {fs['pct']:5.1f}%  "
+                         f"({fs['nonzero']}/{d.size})",
+                    (10, 104), (180, 220, 180), 0.5, 1)
+
+                if ground_mm is not None:
+                    put(vis, f"ground  {int(ground_mm)} mm",
+                        (10, 130), (200, 200, 200), 0.55, 1)
+                    if rs["median"] is not None:
+                        err = rs["median"] - ground_mm
+                        ec = (0, 255, 0) if abs(err) < 15 else \
+                             (0, 200, 255) if abs(err) < 50 else \
+                             (0, 0, 255)
+                        put(vis, f"error   {err:+6.0f} mm",
+                            (10, 156), ec, 0.55, 1)
+
+                if roll_vals:
+                    put(vis, f"rolling {np.median(roll_vals):6.0f} mm",
+                        (10, 182), (150, 255, 150), 0.55, 1)
+
+                if len(frame_times) > 1:
+                    span = frame_times[-1] - frame_times[0]
+                    fps = (len(frame_times) - 1) / span if span > 0 else 0
+                    put(vis, f"{fps:5.1f} fps  "
+                             f"ok={capture.frames_ok}",
+                        (10, 208), (180, 180, 180), 0.5, 1)
+
+                put(vis, f"range 0-{int(args.max_mm)}mm  "
+                         f"cmap {COLORMAPS[cmap_idx][0]}",
+                    (10, 232), (180, 180, 180), 0.5, 1)
+
+                if cur_capture is not None:
+                    remain = args.capture_secs - (now - cur_capture["t0"])
+                    put(vis, f"CAPTURING {remain:4.1f}s  "
+                             f"n={len(cur_vals)}",
+                        (10, 258), (255, 200, 0), 0.6, 2)
+                if recording:
+                    put(vis, "REC", (vis.shape[1] - 60, 24),
+                        (0, 0, 255), 0.6, 2)
+
+            # ---- optional color panel ----
+            c = capture.read_color()
+            if c is not None:
+                ch = c.shape[0]
+                tw = int(c.shape[1] * panel_h / ch)
+                c_disp = cv2.resize(c, (tw, panel_h))
+                display = np.hstack([c_disp, vis])
+            else:
+                display = vis
+
+            # ---- video writer ----
+            if recording:
+                size = (display.shape[1], display.shape[0])
+                if vw is None or vw_size != size:
+                    if vw is not None:
+                        vw.release()
+                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                    vw = cv2.VideoWriter(args.save_video, fourcc, 10.0, size)
+                    vw_size = size
+                vw.write(display)
+
+            # ---- headless auto-capture ----
+            if (args.headless and args.auto_capture > 0
+                    and ground_mm is not None
+                    and (now - last_autocap) >= args.auto_capture
+                    and rs["median"] is not None):
+                last_autocap = now
+                err = rs["median"] - ground_mm
+                row = dict(
+                    t=time.strftime("%Y-%m-%d %H:%M:%S"),
+                    label=args.label,
+                    ground_mm=ground_mm,
+                    median_mm=round(rs["median"], 1),
+                    mean_mm=round(rs["mean"], 1),
+                    std_mm=round(rs["std"], 1),
+                    min_mm=round(rs["vmin"], 1),
+                    max_mm=round(rs["vmax"], 1),
+                    error_mm=round(err, 1),
+                    abs_error_mm=round(abs(err), 1),
+                    valid_pct=round(rs["valid_pct"], 1),
+                    nonzero_pct=round(fs["pct"], 2),
+                    n_frames=1,
+                )
+                captures.append(row)
+                print(f"[{row['t']}] gt={int(ground_mm)}  "
+                      f"med={row['median_mm']}  "
+                      f"err={row['error_mm']:+}  "
+                      f"valid={row['valid_pct']}%  "
+                      f"nz={row['nonzero_pct']}%")
+
+            # ---- 1 Hz status (headless) ----
+            if args.headless and (now - last_status) >= 1.0:
+                last_status = now
+                med_s = (f"{rs['median']:.0f}mm"
+                         if rs["median"] is not None else "-")
+                print(f"[astra-raw] {dw}x{dh} "
+                      f"nonzero={fs['pct']:.1f}% "
+                      f"center={med_s} "
+                      f"ok={capture.frames_ok}")
+
+            # ---- interactive ----
+            if not args.headless:
+                try:
+                    cv2.imshow(win, display)
+                    key = cv2.waitKey(1) & 0xFF
+                except cv2.error as e:
+                    print(f"window lost: {e}")
+                    args.headless = True
+                    continue
+
+                if key in (ord("q"), 27):
+                    break
+                elif key == ord("s"):
+                    if args.save_npy:
+                        npz, png = save_frame(d, args.save_npy, args.label)
+                        print(f"saved {npz}  {png}")
+                    else:
+                        print("set --save-npy to enable frame saving")
+                elif key == ord(" "):
+                    if ground_mm is None:
+                        print("press g to set ground truth first")
+                        continue
+                    if cur_capture is None:
+                        cur_capture = {"t0": now, "ground_mm": ground_mm}
+                        cur_vals = []
+                        print(f"capturing {args.capture_secs:.1f}s "
+                              f"at gt={int(ground_mm)}mm...")
+                    else:
+                        finish_capture(captures, cur_capture,
+                                       cur_vals, args.label)
+                        cur_capture = None
+                        cur_vals = []
+                elif key == ord("g"):
+                    try:
+                        cv2.destroyWindow(win)
+                    except Exception:
+                        pass
+                    v = input("Ground truth (mm): ").strip()
+                    try:
+                        ground_mm = float(v) if v else None
+                    except ValueError:
+                        print("not a number; unchanged")
+                    if ground_mm is not None:
+                        print(f"ground truth = {ground_mm} mm")
+                elif key == ord("r"):
+                    if captures:
+                        print(f"removed {captures.pop()}")
+                elif key == ord("h"):
+                    show_hud = not show_hud
+                elif key == ord("m"):
+                    cmap_idx = (cmap_idx + 1) % len(COLORMAPS)
+                    print(f"cmap: {COLORMAPS[cmap_idx][0]}")
+                elif key == ord("v"):
+                    if not args.save_video:
+                        print("set --save-video to enable recording")
+                    else:
+                        recording = not recording
+                        print(f"recording: {'ON' if recording else 'OFF'}")
+                        if not recording and vw is not None:
+                            vw.release()
+                            vw = None
+                            vw_size = None
+
+            # ---- duration ----
+            if args.duration and wall >= args.duration:
+                break
+
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if not args.headless:
+            try:
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
+        if vw is not None:
+            vw.release()
+            print(f"video -> {args.save_video}")
+        capture.stop()
+
+        if captures:
+            save_csv(csv_path, captures)
+            print(f"\n{len(captures)} captures -> {csv_path}")
+            print_summary(captures)
+        else:
+            print("\nno captures recorded")
+
+    return 0
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main() or 0)
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -1,0 +1,57 @@
+# Environments
+coral_venv/
+piper_plus_env/
+venv/
+
+# Build Artifacts
+.orbbec-build-py39/
+build/
+dist/
+*.so
+
+# Models & Large Files
+*.onnx
+*.onnx.json
+*.whl
+*.whl.1
+*.zip
+models/
+OpenNI2SDK/
+Mobilefacenet-TF2-coral_tpu/
+face-reidentification/
+ros2_bridge/
+mpu6050-data-recording-visualization-tool/
+
+# Audio & Data
+*.wav
+*.csv
+*.npy
+*.jpg
+*.log
+Log/
+*.ok
+*.save
+
+# Python Cache
+__pycache__/
+*.pyc
+
+# Junk & Backups
+*.bak
+*.bak.*
+*.truncated
+=
+0
+0]
+=2
+test for thesis
+testT.py
+
+# Specific files to ignore
+enroll_face.py
+face_collect.py
+scan_snapshot.yaml
+test_a.py
+test_a.py.save
+arcface_embedderOrig.py
+scrfd_detectorOrig.py

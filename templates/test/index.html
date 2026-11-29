@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>MedPal Control</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+    <style>
+        * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+        body { font-family: sans-serif; background: #1a1a2e; color: #eee;
+               margin: 0; padding: 16px; user-select: none; -webkit-user-select: none; }
+        h1 { color: #4fc3f7; font-size: 1.4em; margin: 0 0 12px; }
+        h2 { color: #4fc3f7; font-size: 1em; margin: 0 0 10px; }
+        .container { max-width: 720px; margin: 0 auto; }
+        .video-wrap img { width: 100%; border-radius: 8px; background: #000; display: block; }
+        .panel { background: #16213e; border-radius: 8px; padding: 14px; margin: 14px 0; }
+        .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+        button { padding: 10px 16px; border: none; border-radius: 6px; cursor: pointer; font-size: 0.95em; font-weight: 500; touch-action: none; }
+        .btn-primary { background: #0f3460; color: #fff; }
+        .btn-primary:hover { background: #1a5276; }
+        .btn-danger  { background: #e94560; color: #fff; }
+        .btn-danger:hover { background: #c73650; }
+        .btn-success { background: #16a085; color: #fff; }
+        .btn-success:hover { background: #1abc9c; }
+        .status-box { background: #0f3460; padding: 10px; border-radius: 6px; font-size: 0.9em; margin-top: 8px; line-height: 1.5; }
+        .status-box span { color: #4fc3f7; font-weight: bold; }
+        input[type=text] { padding: 9px; border-radius: 6px; border: 1px solid #0f3460; background: #0d1b2a; color: #eee; width: 180px; }
+        table { width: 100%; border-collapse: collapse; font-size: 0.88em; margin-top: 10px; }
+        th { text-align: left; color: #4fc3f7; padding: 6px 4px; border-bottom: 1px solid #0f3460; }
+        td { padding: 8px 4px; border-bottom: 1px solid #0f3460; }
+        td.mono { font-family: monospace; font-size: 0.95em; }
+
+        /* 9-Way Mecanum D-pad */
+        .dpad { display: grid;
+                grid-template-columns: repeat(3, 1fr);
+                grid-template-rows: repeat(3, 1fr);
+                gap: 8px;
+                max-width: 320px;
+                margin: 0 auto; }
+        .dpad button {
+            padding: 16px 0;
+            font-size: 1.5em;
+            min-height: 64px;
+            border-radius: 10px;
+            background: #0f3460;
+            color: #fff;
+            border: 2px solid #1a5276;
+            transition: background 0.08s;
+        }
+        .dpad button:active,
+        .dpad button.held {
+            background: #4fc3f7;
+            color: #000;
+            border-color: #fff;
+        }
+        .dpad .stop-btn {
+            background: #e94560;
+            border-color: #c73650;
+            font-size: 1.2em;
+        }
+        .dpad .stop-btn:active { background: #ff6b85; }
+        .dpad .empty { visibility: hidden; }
+
+        #drive-status {
+            text-align: center; font-size: 0.85em; margin-top: 12px;
+            padding: 6px; border-radius: 6px; background: #0d1b2a;
+            color: #888; font-family: monospace;
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>MedPal Control Panel</h1>
+
+    <div class="video-wrap">
+        <img src="/video_feed" id="video" alt="live feed">
+    </div>
+
+    <div class="panel">
+        <h2>Status</h2>
+        <div class="status-box">
+            Mode: <span id="s-mode">idle</span> &nbsp;|&nbsp;
+            Following: <span id="s-follow">none</span> &nbsp;|&nbsp;
+            Locked: <span id="s-locked">no</span> &nbsp;|&nbsp;
+            Servo: <span id="s-servo">closed</span>
+        </div>
+    </div>
+
+    <div class="panel">
+        <h2>Manual Mecanum Drive</h2>
+        <div class="dpad">
+            <!-- Top Row -->
+            <button class="dp-btn" data-cmd="diag_fl">↖</button>
+            <button class="dp-btn" data-cmd="forward">▲</button>
+            <button class="dp-btn" data-cmd="diag_fr">↗</button>
+            
+            <!-- Middle Row -->
+            <button class="dp-btn" data-cmd="strafe_left">◄</button>
+            <button class="dp-btn stop-btn" data-cmd="stop">■</button>
+            <button class="dp-btn" data-cmd="strafe_right">►</button>
+            
+            <!-- Bottom Row -->
+            <button class="dp-btn" data-cmd="diag_bl">↙</button>
+            <button class="dp-btn" data-cmd="backward">▼</button>
+            <button class="dp-btn" data-cmd="diag_br">↘</button>
+        </div>
+        <div id="drive-status">Idle — hold a button to move</div>
+    </div>
+
+    <div class="panel">
+        <h2>Medication Dispenser</h2>
+        <div class="btn-row">
+            <button class="btn-success" onclick="servo('open')">Open</button>
+            <button class="btn-danger"  onclick="servo('close')">Close</button>
+            <button class="btn-primary" onclick="servo('toggle')">Toggle</button>
+        </div>
+    </div>
+
+    <div class="panel">
+        <h2>Register New Person</h2>
+        <div class="btn-row">
+            <input type="text" id="enroll-name" placeholder="Person name">
+            <button class="btn-primary" onclick="enroll()">Capture Face</button>
+            <button class="btn-success" onclick="train()">Retrain Now</button>
+        </div>
+        <div class="status-box" id="enroll-status">Enter a name and click Capture Face.</div>
+    </div>
+
+    <div class="panel">
+        <h2>Follow Target</h2>
+        <div class="btn-row" id="people-list"></div>
+    </div>
+</div>
+
+<script>
+    // ---- API helpers ----
+    const api = (path, body) => fetch(path, {
+        method: body !== undefined ? 'POST' : 'GET',
+        headers: body !== undefined ? {'Content-Type': 'application/json'} : {},
+        body: body !== undefined ? JSON.stringify(body) : undefined
+    }).then(r => r.json());
+
+    // ---- Hold-to-move D-pad ----
+    (function () {
+        const HOLD_INTERVAL_MS = 200; // Faster than ESP32 500ms watchdog
+        const statusEl = document.getElementById('drive-status');
+        let active_cmd = null;
+        let hold_timer = null;
+
+        function setStatus(text, color) {
+            statusEl.textContent = text;
+            statusEl.style.color = color || '#888';
+        }
+
+        async function sendCommand(cmd) {
+            try {
+                await fetch('/api/command', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({command: cmd})
+                });
+            } catch (e) { /* ignore */ }
+        }
+
+        function startHold(cmd, btn) {
+            if (active_cmd === cmd) return;
+            stopHold();
+            active_cmd = cmd;
+            btn.classList.add('held');
+            setStatus('Moving: ' + cmd, '#4fc3f7');
+            sendCommand(cmd);
+            hold_timer = setInterval(() => sendCommand(cmd), HOLD_INTERVAL_MS);
+        }
+
+        function stopHold() {
+            if (hold_timer) { clearInterval(hold_timer); hold_timer = null; }
+            if (active_cmd) { sendCommand('stop'); active_cmd = null; }
+            document.querySelectorAll('.dp-btn.held').forEach(b => b.classList.remove('held'));
+            setStatus('Idle', '#888');
+        }
+
+        document.querySelectorAll('.dp-btn').forEach(btn => {
+            const cmd = btn.getAttribute('data-cmd');
+            if (cmd === 'stop') {
+                btn.addEventListener('pointerdown', e => {
+                    e.preventDefault(); stopHold(); sendCommand('stop');
+                    setStatus('Stopped', '#e94560');
+                });
+                return;
+            }
+            btn.addEventListener('pointerdown', e => {
+                e.preventDefault();
+                btn.setPointerCapture(e.pointerId);
+                startHold(cmd, btn);
+            });
+            const release = e => { e.preventDefault(); stopHold(); };
+            btn.addEventListener('pointerup', release);
+            btn.addEventListener('pointercancel', release);
+            btn.addEventListener('lostpointercapture', release);
+        });
+
+        window.addEventListener('blur', stopHold);
+        window.addEventListener('pagehide', stopHold);
+        window.addEventListener('beforeunload', stopHold);
+    })();
+
+    // ---- Servo ----
+    function servo(a) { api('/api/servo', {action: a}); }
+
+    // ---- Enroll ----
+    function enroll() {
+        const name = document.getElementById('enroll-name').value.trim();
+        if (!name) return alert('Enter a name first.');
+        document.getElementById('enroll-status').textContent = 'Capturing crops for ' + name + '...';
+        api('/api/enroll', {name, samples: 30}).then(d => {
+            if (d.status === 'started') document.getElementById('enroll-status').textContent = 'Capturing ' + d.samples + ' crops for ' + d.name;
+            else alert('Error: ' + d.msg);
+        });
+    }
+
+    function train() {
+        document.getElementById('enroll-status').textContent = 'Training classifier...';
+        api('/api/train', {}).then(d => {
+            if (d && d.status === 'error') document.getElementById('enroll-status').textContent = 'Error: ' + d.msg;
+            else document.getElementById('enroll-status').textContent = 'Training started. Watch terminal.';
+        }).catch(err => { document.getElementById('enroll-status').textContent = 'Network error: ' + err; });
+    }
+
+    // ---- Follow ----
+    function follow(name) { api('/api/follow', {name}); }
+
+    // ---- Poll ----
+    function refresh() {
+        fetch('/api/status').then(r => r.json()).then(d => {
+            document.getElementById('s-mode').textContent = d.mode;
+            document.getElementById('s-follow').textContent = d.follow_name || 'none';
+            document.getElementById('s-locked').textContent = d.locked ? 'yes' : 'no';
+            document.getElementById('s-servo').textContent = d.servo_open ? 'OPEN' : 'closed';
+
+            const list = document.getElementById('people-list');
+            list.innerHTML = '';
+            if (d.people) {
+                d.people.forEach(p => {
+                    const b = document.createElement('button');
+                    b.className = 'btn-primary'; b.textContent = p;
+                    b.onclick = () => follow(p);
+                    list.appendChild(b);
+                });
+            }
+        });
+    }
+    setInterval(refresh, 2000);
+    refresh();
+</script>
+</body>
+</html>
